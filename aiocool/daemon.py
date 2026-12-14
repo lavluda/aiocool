@@ -1,0 +1,375 @@
+"""aiocoold: the root daemon. Owns the hardware, runs fan curves, serves a local JSON socket.
+
+Safety rules:
+- every accepted curve reaches 100 % by curve.FULL_SPEED_BY °C
+- a curve whose sensor cannot be read drives its fan to 100 %
+- a device that disappears is retried every tick; its fans are re-applied when it returns
+- a channel that refuses a command fails only its own rule, never the device's other fans
+- on exit (SIGTERM/SIGINT/crash) every channel aiocool touched is handed back:
+  hwmon -> the original firmware mode (remembered on disk), AIO -> a safe curve in the cooler
+"""
+import argparse
+import collections
+import grp
+import json
+import logging
+import os
+import signal
+import socket
+import threading
+
+from . import DEFAULT_CONFIG, __version__
+from .backends import ChannelError, make
+from .config import ConfigError, load
+from .curve import duty_for, validate
+
+log = logging.getLogger("aiocoold")
+MAX_CLIENTS = 8
+HISTORY = 150  # samples per sensor kept for clients (5 min at the default 2 s interval)
+
+
+class Daemon:
+    def __init__(self, cfg, devices=None):
+        self.cfg = cfg
+        state_dir = os.path.dirname(cfg["state_file"])
+        self.devices = devices if devices is not None else \
+            {n: make(n, s, state_dir) for n, s in cfg["devices"].items()}
+        self.online = {}        # device name -> bool
+        self.lock = threading.RLock()
+        self.closed = False
+        self.temps, self.rpms, self.info = {}, {}, {}
+        self.duty = {}          # fan ref -> last duty applied (None = handed to hardware/firmware)
+        self.touched = set()    # fan refs aiocool changed, to hand back on exit
+        self.sw_fallback = set()  # fan refs whose device turned out not to support on-device curves
+        self.errors = {}
+        self.edited = {}        # "profile|fan" -> curve changed through the API (persisted)
+        self.history = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
+        self._load_state()
+        self.profile = cfg["default_profile"]  # gaming etc. never survives a restart
+
+    # ---- persistent curve edits -------------------------------------------------------------
+    def _rule(self, profile, fan):
+        for r in self.cfg["profiles"].get(profile, {}).get("fans", []):
+            if r["fan"] == fan:
+                return r
+
+    def _load_state(self):
+        try:
+            with open(self.cfg["state_file"]) as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            return
+        for key, pts in (st.get("curves") or {}).items():
+            profile, _, fan = key.partition("|")
+            rule = self._rule(profile, fan)
+            try:
+                if not rule or rule["mode"] != "curve":
+                    raise ValueError("rule no longer exists")
+                rule["curve"] = validate(pts)
+                self.edited[key] = rule["curve"]
+            except ValueError as e:
+                log.warning("ignoring saved curve %s: %s", key, e)
+
+    def _save_state(self):
+        path = self.cfg["state_file"]
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w") as f:
+            json.dump({"curves": self.edited}, f)
+        os.replace(path + ".tmp", path)
+
+    # ---- hardware ---------------------------------------------------------------------------
+    def _ensure_open(self, name):
+        if self.online.get(name):
+            return True
+        dev = self.devices[name]
+        try:
+            dev.open()
+            dev.init(**self.cfg["profiles"][self.profile]["init"].get(name, {}))
+        except Exception as e:  # any driver/USB error: keep running, retry next tick
+            if self.errors.get(name) != str(e):
+                log.error("device %s unavailable: %s", name, e)
+            self.errors[name] = str(e)
+            self.online[name] = False
+            return False
+        log.info("device %s online: %s", name, getattr(dev, "description", ""))
+        self.errors.pop(name, None)
+        self.online[name] = True
+        for f in list(self.duty):  # force re-apply of this device's fans
+            if f.startswith(name + ":"):
+                del self.duty[f]
+        return True
+
+    def _fail(self, name, e):
+        log.error("device %s error: %s", name, e)
+        self.errors[name] = str(e)
+        self.online[name] = False
+        try:
+            self.devices[name].close()
+        except Exception:
+            pass
+
+    def _apply(self, rule, duty):
+        """duty None = hand to hardware (auto / on-device curve).
+        Returns True (applied), False (failed) or 'unsupported' (no on-device curve)."""
+        name, ch, fan = rule["device"], rule["channel"], rule["fan"]
+        if not self.online.get(name):
+            return False
+        dev = self.devices[name]
+        try:
+            if rule["mode"] == "auto":
+                dev.set_auto(ch)
+                self.touched.discard(fan)
+            elif duty is None:
+                if not dev.hw_curve(ch, rule["curve"]):
+                    return "unsupported"
+                self.touched.add(fan)
+            else:
+                dev.set_duty(ch, duty)
+                self.touched.add(fan)
+        except ChannelError as e:
+            if self.errors.get(fan) != str(e):
+                log.error("%s: %s", fan, e)
+            self.errors[fan] = str(e)
+            self.duty[fan] = duty  # don't hammer a channel that refuses; retried on profile change
+            return False
+        except Exception as e:
+            self._fail(name, e)
+            return False
+        self.errors.pop(fan, None)
+        self.duty[fan] = duty
+        return True
+
+    def tick(self):
+        with self.lock:
+            if self.closed:
+                return
+            temps, rpms, info = {}, {}, {}
+            for name, dev in self.devices.items():
+                if not self._ensure_open(name):
+                    continue
+                try:
+                    t, r, i = dev.read()
+                except Exception as e:
+                    self._fail(name, e)
+                    continue
+                temps.update({"%s:%s" % (name, k): v for k, v in t.items()})
+                rpms.update({"%s:%s" % (name, k): v for k, v in r.items()})
+                info.update({"%s:%s" % (name, k): v for k, v in i.items()})
+            self.temps, self.rpms, self.info = temps, rpms, info
+            for k, v in list(temps.items()) + list(rpms.items()):
+                self.history[k].append(v)
+            for rule in self.cfg["profiles"][self.profile]["fans"]:
+                self._run_rule(rule)
+
+    def _run_rule(self, rule):
+        fan, last = rule["fan"], self.duty.get(rule["fan"], "unset")
+        if rule["mode"] == "auto":
+            if last == "unset":
+                self._apply(rule, None)
+            return
+        if rule["mode"] == "duty":
+            if last != rule["duty"]:
+                self._apply(rule, rule["duty"])
+            return
+        if rule.get("hardware") and fan not in self.sw_fallback:
+            if last is None:
+                return  # curve already lives in the device
+            res = self._apply(rule, None)
+            if res != "unsupported":
+                return  # applied, or device/channel failed: retried next tick / on reconnect
+            self.sw_fallback.add(fan)
+            log.warning("%s: no on-device curve support, running it in software", fan)
+        t = self.temps.get(rule["sensor"])
+        target = 100.0 if t is None else round(duty_for(rule["curve"], t), 1)
+        if t is None and last != 100.0:
+            log.error("%s: sensor %s unreadable -> 100%%", fan, rule["sensor"])
+        if last in ("unset", None) or abs(target - last) >= self.cfg["hysteresis"] or (target == 100 and last != 100):
+            self._apply(rule, target)
+
+    # ---- commands (socket / CLI) ------------------------------------------------------------
+    def set_profile(self, name):
+        with self.lock:
+            if self.closed:
+                raise ValueError("daemon is shutting down")
+            if name not in self.cfg["profiles"]:
+                raise ValueError("no profile %r (have: %s)" % (name, ", ".join(self.cfg["profiles"])))
+            old = {r["fan"] for r in self.cfg["profiles"][self.profile]["fans"]}
+            self.profile = name
+            prof = self.cfg["profiles"][name]
+            for dev, kw in prof["init"].items():
+                if self._ensure_open(dev):
+                    try:
+                        self.devices[dev].init(**kw)
+                    except Exception as e:
+                        self._fail(dev, e)
+            self.duty.clear()
+            new = {r["fan"] for r in prof["fans"]}
+            for fan in (old - new) & self.touched:  # fans the new profile doesn't manage
+                d, _, ch = fan.partition(":")
+                self._apply({"fan": fan, "device": d, "channel": ch, "mode": "auto"}, None)
+            log.info("profile -> %s", name)
+            self.tick()
+
+    def set_curve(self, profile, fan, points):
+        with self.lock:
+            if self.closed:
+                raise ValueError("daemon is shutting down")
+            rule = self._rule(profile, fan)
+            if not rule:
+                raise ValueError("no fan %r in profile %r" % (fan, profile))
+            if rule["mode"] != "curve":
+                raise ValueError("%s is not a curve rule" % fan)
+            rule["curve"] = validate(points)
+            self.edited["%s|%s" % (profile, fan)] = rule["curve"]
+            self._save_state()
+            if profile == self.profile:
+                self.duty.pop(fan, None)
+            self.tick()
+
+    def status(self):
+        with self.lock:
+            rules = []
+            for r in self.cfg["profiles"][self.profile]["fans"]:
+                d = self.duty.get(r["fan"])
+                rule = {"fan": r["fan"], "mode": r["mode"], "duty": d, "error": self.errors.get(r["fan"])}
+                if r["mode"] == "curve":
+                    t = self.temps.get(r["sensor"])
+                    on_dev = bool(r.get("hardware")) and r["fan"] not in self.sw_fallback and d is None
+                    rule.update(sensor=r["sensor"], temp=t, curve=r["curve"], hardware=on_dev)
+                    if on_dev and t is not None:
+                        rule["duty"] = round(duty_for(r["curve"], t), 1)  # what the device is running
+                rules.append(rule)
+            return {"version": __version__, "profile": self.profile, "profiles": list(self.cfg["profiles"]),
+                    "temps": self.temps, "rpms": self.rpms, "info": self.info, "rules": rules,
+                    "devices": {n: {"online": bool(self.online.get(n)), "error": self.errors.get(n),
+                                    "description": getattr(d, "description", n)}
+                                for n, d in self.devices.items()}}
+
+    def handle(self, req):
+        if not isinstance(req, dict):
+            raise ValueError("request must be a JSON object")
+        cmd = req.get("cmd")
+        if cmd == "status":
+            return self.status()
+        if cmd == "history":
+            with self.lock:
+                return {"interval": self.cfg["interval"], "series": {k: list(v) for k, v in self.history.items()}}
+        if cmd == "profile":
+            self.set_profile(req.get("name"))
+            return self.status()
+        if cmd == "set_curve":
+            self.set_curve(req.get("profile"), req.get("fan"), req.get("curve"))
+            return self.status()
+        raise ValueError("unknown command %r" % cmd)
+
+    def shutdown(self):
+        with self.lock:
+            self.closed = True
+            for fan in list(self.touched):
+                d, _, ch = fan.partition(":")
+                try:  # try every channel, even on a device that just errored
+                    self.devices[d].set_auto(ch)
+                    self.touched.discard(fan)
+                except Exception as e:
+                    log.error("could not release %s: %s", fan, e)
+            for name, dev in self.devices.items():
+                self.online[name] = False
+                try:
+                    dev.close()
+                except Exception:
+                    pass
+            log.info("released fans%s", "" if not self.touched else " except " + ", ".join(sorted(self.touched)))
+
+
+def serve(daemon, path, group):
+    if os.path.exists(path):
+        os.unlink(path)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    try:
+        gid = grp.getgrnam(group).gr_gid
+        os.chown(path, 0, gid)
+        os.chmod(path, 0o660)   # root + group may switch profiles / edit curves
+    except (KeyError, PermissionError):
+        os.chmod(path, 0o600)   # no such group: root only
+        log.warning("group %r missing: socket is root-only", group)
+    srv.listen(MAX_CLIENTS)
+    slots = threading.BoundedSemaphore(MAX_CLIENTS)
+
+    def client(conn):
+        try:
+            with conn:
+                conn.settimeout(5)
+                try:
+                    buf = b""
+                    while not buf.endswith(b"\n") and len(buf) < 65536:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    resp = {"ok": True, "data": daemon.handle(json.loads(buf or b"{}"))}
+                except (ValueError, TypeError) as e:
+                    resp = {"ok": False, "error": str(e)}
+                except Exception as e:
+                    log.exception("request failed")
+                    resp = {"ok": False, "error": "internal error: %s" % e}
+                try:
+                    conn.sendall(json.dumps(resp).encode() + b"\n")
+                except OSError:
+                    pass
+        finally:
+            slots.release()
+
+    def loop():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            if not slots.acquire(blocking=False):
+                conn.close()  # too many clients at once
+                continue
+            try:
+                threading.Thread(target=client, args=(conn,), daemon=True).start()
+            except RuntimeError:
+                slots.release()
+                conn.close()
+
+    threading.Thread(target=loop, daemon=True).start()
+    return srv
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="aiocoold", description="aiocool cooling daemon (run as root)")
+    ap.add_argument("-c", "--config", default=DEFAULT_CONFIG)
+    ap.add_argument("-v", "--verbose", action="store_true")
+    a = ap.parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        cfg = load(a.config)
+    except ConfigError as e:
+        log.error("config: %s", e)
+        return 2
+    d = Daemon(cfg)
+    stop = threading.Event()
+    for s in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, lambda *_: stop.set())
+    srv = serve(d, cfg["socket"], cfg["socket_group"])
+    log.info("aiocoold %s: profile %s, socket %s", __version__, d.profile, cfg["socket"])
+    try:
+        d.set_profile(d.profile)
+        while not stop.wait(cfg["interval"]):
+            d.tick()
+    finally:
+        srv.close()
+        d.shutdown()
+        try:
+            os.unlink(cfg["socket"])
+        except OSError:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

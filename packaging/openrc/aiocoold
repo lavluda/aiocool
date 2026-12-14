@@ -1,0 +1,15 @@
+#!/sbin/openrc-run
+# OpenRC (Gentoo, Alpine, Artix). Install to /etc/init.d/aiocoold, then: rc-update add aiocoold default
+description="aiocool AIO cooler and fan control daemon"
+command="/usr/local/bin/aiocoold"
+command_args="-c /etc/aiocool/config.toml"
+command_background=true
+pidfile="/run/aiocoold.pid"
+output_log="/var/log/aiocoold.log"
+error_log="/var/log/aiocoold.log"
+retry="TERM/15/KILL/5"
+
+depend() {
+    need localmount
+    after udev
+}

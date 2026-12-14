@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=aiocool
+GenericName=Cooling Control
+Comment=Monitor temperatures and control AIO coolers and fans
+Exec=aiocool-gui
+Icon=io.github.aiocool.Aiocool
+Terminal=false
+Categories=System;Monitor;Settings;HardwareSettings;
+Keywords=fan;pump;cooler;aio;temperature;liquid;curve;
+StartupNotify=true
+StartupWMClass=io.github.aiocool.Aiocool

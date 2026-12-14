@@ -1,0 +1,14 @@
+[Unit]
+Description=aiocool AIO cooler and fan control daemon
+After=systemd-udev-settle.service local-fs.target
+
+[Service]
+ExecStart=/usr/local/bin/aiocoold -c /etc/aiocool/config.toml
+Restart=on-failure
+RestartSec=3
+# SIGTERM hands every fan back to firmware / a safe on-device curve before exit
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

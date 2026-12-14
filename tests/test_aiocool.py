@@ -1,0 +1,295 @@
+"""Hardware-free tests: curves, config validation, daemon control logic, hwmon sysfs handling,
+socket round trip. Run: python3 -m unittest discover -s tests"""
+import copy
+import os
+import tempfile
+import unittest
+
+from aiocool import config, curve
+from aiocool.backends import ChannelError, DeviceError, hwmon
+from aiocool.client import ClientError, request
+from aiocool.daemon import Daemon, serve
+
+EXAMPLE = os.path.join(os.path.dirname(__file__), "..", "examples", "h100i-pro.toml")
+
+
+class FakeDevice:
+    def __init__(self, temps=None, rpms=None, hw_curve=True):
+        self.temps, self.rpms, self.can_curve = temps or {}, rpms or {}, hw_curve
+        self.calls, self.fail_read, self.bad_channels = [], False, set()
+
+    def open(self):
+        pass
+
+    def close(self):
+        pass
+
+    def init(self, **kw):
+        self.calls.append(("init", kw))
+
+    def read(self):
+        if self.fail_read:
+            raise OSError("usb gone")
+        return dict(self.temps), dict(self.rpms), {}
+
+    def set_duty(self, ch, pct):
+        if ch in self.bad_channels:
+            raise ChannelError("%s refuses" % ch)
+        self.calls.append(("duty", ch, pct))
+
+    def set_auto(self, ch):
+        if ch in self.bad_channels:
+            raise ChannelError("%s refuses" % ch)
+        self.calls.append(("auto", ch))
+
+    def hw_curve(self, ch, pts):
+        self.calls.append(("hw_curve", ch))
+        return self.can_curve
+
+    def last(self, kind):
+        return [c for c in self.calls if c[0] == kind][-1]
+
+
+def make_cfg(state_dir, path=EXAMPLE):
+    cfg = config.load(path)
+    cfg["state_file"] = os.path.join(state_dir, "state.json")
+    return cfg
+
+
+class CurveTest(unittest.TestCase):
+    def test_interpolate_and_clamp(self):
+        pts = curve.validate([[30, 30], [50, 100]])
+        self.assertEqual(curve.duty_for(pts, 20), 30)
+        self.assertEqual(curve.duty_for(pts, 40), 65)
+        self.assertEqual(curve.duty_for(pts, 90), 100)
+
+    def test_rejects_unsafe_curves(self):
+        for bad in ([[30, 30]],                       # one point
+                    [[30, 50], [40, 40], [50, 100]],  # slows down when hotter
+                    [[30, 30], [30, 100]],            # duplicate temperature
+                    [[30, 30], [40, 120]],            # duty > 100
+                    [[0, 0], [200, 0]],               # never speeds up
+                    [[30, 30], [99, 100]],            # full speed too late
+                    [[float("nan"), 0], [50, 100]],   # NaN
+                    [[30, 30], [float("inf"), 100]],
+                    "x"):
+            with self.assertRaises(ValueError, msg=bad):
+                curve.validate(bad)
+
+    def test_parse_roundtrip(self):
+        pts = curve.parse("40:50, 30:30 55:100")
+        self.assertEqual(curve.fmt(pts), "30:30 40:50 55:100")
+        with self.assertRaises(ValueError):
+            curve.parse("30 40")
+
+
+class ConfigTest(unittest.TestCase):
+    base = {"devices": {"aio": {"driver": "liquidctl"}, "cpu": {"driver": "hwmon", "chip": "k10temp"}},
+            "profiles": {"p": {"fans": []}}}
+
+    def parse_with(self, rule=None, **top):
+        data = copy.deepcopy(self.base)
+        data.update(top)
+        if rule:
+            data["profiles"]["p"]["fans"] = [rule]
+        return config.parse(data)
+
+    def test_example_loads(self):
+        cfg = config.load(EXAMPLE)
+        self.assertEqual(cfg["default_profile"], "normal")
+        self.assertEqual(cfg["profiles"]["gaming"]["fans"][0]["duty"], 100)
+
+    def test_rejects_rule_errors(self):
+        good = [[30, 30], [50, 100]]
+        for rule in ({"fan": "aio:fan"},                                  # no mode
+                     {"fan": "aio:fan", "duty": 50, "auto": True},          # two modes
+                     {"fan": "nope:fan", "duty": 50},                       # unknown device
+                     {"fan": "aio:fan", "curve": good},                     # curve without sensor
+                     {"fan": "aio:fan", "duty": 150},
+                     {"fan": "aio:fan", "duty": True},
+                     # on-device curve can only follow the cooler's own sensor
+                     {"fan": "aio:fan", "sensor": "cpu:temp1", "curve": good, "hardware": True}):
+            with self.assertRaises(config.ConfigError, msg=rule):
+                self.parse_with(rule)
+
+    def test_rejects_bad_globals(self):
+        for top in ({"hysteresis": 200}, {"hysteresis": -1}, {"interval": "fast"}, {"interval": 0.1}):
+            with self.assertRaises(config.ConfigError, msg=top):
+                self.parse_with(**top)
+
+
+class DaemonTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.aio = FakeDevice({"liquid_temperature": 45.0}, {"fan_1_speed": 1200})
+        self.cpu = FakeDevice({"temp1": 70.0})
+        self.board = FakeDevice()
+        self.d = self.daemon()
+
+    def daemon(self):
+        return Daemon(make_cfg(self.tmp.name), {"aio": self.aio, "cpu": self.cpu, "board": self.board})
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_normal_profile_uses_on_device_curve(self):
+        self.d.set_profile("normal")
+        self.assertIn(("init", {"pump_mode": "balanced"}), self.aio.calls)
+        self.assertEqual(self.aio.last("hw_curve"), ("hw_curve", "fan"))
+        self.assertEqual(self.board.last("auto"), ("auto", "pwm6"))
+        self.assertEqual(self.d.status()["rules"][0]["duty"], 55.0)  # 45°C on the curve
+
+    def test_software_curve_fallback_and_hysteresis(self):
+        self.aio.can_curve = False
+        self.d.set_profile("normal")
+        self.assertEqual(self.aio.last("duty"), ("duty", "fan", 55.0))
+        n = len(self.aio.calls)
+        self.aio.temps["liquid_temperature"] = 45.3   # +0.9 % duty: below hysteresis
+        self.d.tick()
+        self.assertEqual(len(self.aio.calls), n)
+        self.aio.temps["liquid_temperature"] = 50.0
+        self.d.tick()
+        self.assertEqual(self.aio.last("duty"), ("duty", "fan", 70.0))
+        self.assertFalse(self.d.status()["rules"][0]["hardware"])
+
+    def test_offline_device_does_not_disable_on_device_curve(self):
+        self.aio.fail_read = True
+        self.d.set_profile("normal")      # aio goes offline during the first tick
+        self.aio.fail_read = False
+        self.d.tick()                     # back: the curve must go into the cooler, not software
+        self.assertEqual(self.aio.last("hw_curve"), ("hw_curve", "fan"))
+        self.assertNotIn("aio:fan", self.d.sw_fallback)
+
+    def test_missing_sensor_goes_full_speed(self):
+        self.aio.can_curve = False
+        self.d.set_profile("normal")
+        del self.aio.temps["liquid_temperature"]
+        self.d.tick()
+        self.assertEqual(self.aio.last("duty"), ("duty", "fan", 100.0))
+
+    def test_gaming_then_back(self):
+        self.d.set_profile("gaming")
+        self.assertIn(("init", {"pump_mode": "performance"}), self.aio.calls)
+        self.assertEqual(self.board.last("duty"), ("duty", "pwm6", 100.0))
+        self.d.set_profile("normal")
+        self.assertEqual(self.board.last("auto"), ("auto", "pwm6"))
+
+    def test_device_loss_and_return(self):
+        self.d.set_profile("gaming")
+        self.aio.fail_read = True
+        self.d.tick()
+        self.assertFalse(self.d.status()["devices"]["aio"]["online"])
+        self.aio.fail_read = False
+        self.aio.calls.clear()
+        self.d.tick()  # reconnects, re-inits, re-applies
+        self.assertIn(("init", {"pump_mode": "performance"}), self.aio.calls)
+        self.assertEqual(self.aio.last("duty"), ("duty", "fan", 100.0))
+
+    def test_bad_channel_fails_only_its_rule(self):
+        self.board.bad_channels.add("pwm6")
+        self.d.set_profile("gaming")
+        st = self.d.status()
+        self.assertTrue(st["devices"]["board"]["online"])
+        self.assertIn("refuses", st["rules"][1]["error"])
+        self.assertEqual(self.aio.last("duty"), ("duty", "fan", 100.0))
+        n = len(self.board.calls)
+        self.d.tick()  # no retry storm
+        self.assertEqual(len(self.board.calls), n)
+
+    def test_shutdown_releases_every_fan_even_if_one_fails(self):
+        self.d.set_profile("gaming")
+        self.board.bad_channels.add("pwm6")
+        self.d.shutdown()
+        self.assertEqual(self.aio.last("auto"), ("auto", "fan"))
+        with self.assertRaises(ValueError):   # nothing may re-take the fans after shutdown
+            self.d.set_profile("gaming")
+        n = len(self.aio.calls)
+        self.d.tick()
+        self.assertEqual(len(self.aio.calls), n)
+
+    def test_curve_edit_persists_by_fan(self):
+        self.d.set_profile("normal")
+        self.d.set_curve("normal", "aio:fan", [[30, 40], [50, 100]])
+        d2 = self.daemon()
+        self.assertEqual(d2._rule("normal", "aio:fan")["curve"], [(30.0, 40.0), (50.0, 100.0)])
+        with self.assertRaises(ValueError):
+            self.d.set_curve("normal", "board:pwm6", [[30, 40], [50, 100]])  # auto rule
+        with self.assertRaises(ValueError):
+            self.d.set_curve("normal", "aio:fan", [[0, 0], [200, 0]])        # unsafe
+        with self.assertRaises(ValueError):
+            self.d.set_profile("nope")
+
+    def test_history_keeps_recent_samples(self):
+        self.d.set_profile("normal")
+        for t in (46.0, 47.0):
+            self.aio.temps["liquid_temperature"] = t
+            self.d.tick()
+        h = self.d.handle({"cmd": "history"})
+        self.assertEqual(h["series"]["aio:liquid_temperature"][-2:], [46.0, 47.0])
+        self.assertEqual(h["interval"], 2.0)
+
+    def test_socket_roundtrip(self):
+        path = os.path.join(self.tmp.name, "s.sock")
+        srv = serve(self.d, path, "no-such-group-aiocool")
+        try:
+            self.d.set_profile("normal")
+            self.assertEqual(request("status", path)["profile"], "normal")
+            self.assertEqual(request("profile", path, name="gaming")["profile"], "gaming")
+            for bad in ({"name": "bogus"},):
+                with self.assertRaises(ClientError):
+                    request("profile", path, **bad)
+            with self.assertRaises(ClientError):
+                request("set_curve", path, profile="normal", fan="aio:fan", curve=[["nan", 0], [50, 100]])
+        finally:
+            srv.close()
+
+
+class HwmonTest(unittest.TestCase):
+    """Fake sysfs tree: original pwm_enable must survive a daemon crash."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.join(self.tmp.name, "hwmon")
+        self.chip = os.path.join(self.root, "hwmon3")
+        os.makedirs(self.chip)
+        for f, v in (("name", "nct6687"), ("pwm1", "120"), ("pwm1_enable", "2"), ("fan1_input", "900"),
+                     ("temp1_input", "41500"), ("temp1_label", "CPU")):
+            with open(os.path.join(self.chip, f), "w") as fh:
+                fh.write(v + "\n")
+        self.old_root, hwmon.ROOT = hwmon.ROOT, self.root
+        self.state = os.path.join(self.tmp.name, "state")
+
+    def tearDown(self):
+        hwmon.ROOT = self.old_root
+        self.tmp.cleanup()
+
+    def val(self, f):
+        with open(os.path.join(self.chip, f)) as fh:
+            return fh.read().strip()
+
+    def test_read_and_crash_safe_restore(self):
+        dev = hwmon.HwmonDevice("board", "nct6687", state_dir=self.state)
+        dev.open()
+        temps, rpms, info = dev.read()
+        self.assertEqual((temps["temp1"], rpms["fan1"], info["temp1_label"]), (41.5, 900, "CPU"))
+        dev.set_duty("pwm1", 100)
+        self.assertEqual((self.val("pwm1_enable"), self.val("pwm1")), ("1", "255"))
+        # simulated crash: a fresh process must still restore the firmware mode (2), not manual
+        dev2 = hwmon.HwmonDevice("board", "nct6687", state_dir=self.state)
+        dev2.open()
+        dev2.set_duty("pwm1", 50)
+        dev2.set_auto("pwm1")
+        self.assertEqual(self.val("pwm1_enable"), "2")
+
+    def test_bad_channel_is_channel_error(self):
+        dev = hwmon.HwmonDevice("board", "nct6687")
+        dev.open()
+        for ch in ("pwm9", "fan1"):
+            with self.assertRaises(ChannelError):
+                dev.set_duty(ch, 50)
+        with self.assertRaises(DeviceError):
+            hwmon.HwmonDevice("x", "no-such-chip").open()
+
+
+if __name__ == "__main__":
+    unittest.main()

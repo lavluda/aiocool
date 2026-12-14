@@ -1,0 +1,20 @@
+#!/bin/sh
+# FreeBSD rc.d. Install to /usr/local/etc/rc.d/aiocoold, then: sysrc aiocoold_enable=YES
+# PROVIDE: aiocoold
+# REQUIRE: LOGIN devd
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=aiocoold
+rcvar=aiocoold_enable
+load_rc_config $name
+: ${aiocoold_enable:=NO}
+: ${aiocoold_config:=/usr/local/etc/aiocool/config.toml}
+
+# -P: pidfile holds the daemon(8) supervisor, which forwards SIGTERM to aiocoold
+pidfile=/var/run/${name}.pid
+command=/usr/sbin/daemon
+command_args="-f -P ${pidfile} -o /var/log/aiocoold.log /usr/local/bin/aiocoold -c ${aiocoold_config}"
+
+run_rc_command "$1"

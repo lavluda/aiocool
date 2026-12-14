@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aiocool"
+version = "0.1.0"
+description = "AIO liquid cooler and fan control daemon, CLI and GUI for Linux and the BSDs"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "GPL-3.0-or-later" }
+authors = [{ name = "S M Ibrahim" }]
+keywords = ["aio", "liquid cooling", "fan control", "liquidctl", "hwmon", "gtk"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Environment :: X11 Applications :: GTK",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: POSIX :: BSD",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Hardware",
+    "Topic :: System :: Monitoring",
+]
+dependencies = ["tomli>=1.1; python_version < '3.11'"]
+
+[project.optional-dependencies]
+aio = ["liquidctl>=1.13"]
+
+[project.scripts]
+aiocoold = "aiocool.daemon:main"
+aiocool = "aiocool.cli:main"
+
+[project.gui-scripts]
+aiocool-gui = "aiocool.gui:main"
+
+[tool.setuptools]
+packages = ["aiocool", "aiocool.backends"]

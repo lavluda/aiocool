@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3a8ff0"/>
+      <stop offset="1" stop-color="#1c5fc2"/>
+    </linearGradient>
+    <linearGradient id="drop" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#9be7ff"/>
+      <stop offset="1" stop-color="#36c3f2"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="10" width="112" height="110" rx="26" fill="#123f86"/>
+  <rect x="8" y="8" width="112" height="108" rx="26" fill="url(#bg)"/>
+  <g transform="translate(64 62)" fill="#ffffff" fill-opacity="0.95">
+    <path id="blade" d="M0 -6 C 6 -26, 26 -36, 34 -24 C 38 -16, 22 -8, 6 -2 Z"/>
+    <use href="#blade" transform="rotate(72)"/>
+    <use href="#blade" transform="rotate(144)"/>
+    <use href="#blade" transform="rotate(216)"/>
+    <use href="#blade" transform="rotate(288)"/>
+    <circle r="11" fill="#1c5fc2"/>
+    <path d="M0 -8 C 4 -2, 7 2, 7 5 A 7 7 0 0 1 -7 5 C -7 2, -4 -2, 0 -8 Z" fill="url(#drop)"/>
+  </g>
+</svg>

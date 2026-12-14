@@ -1,0 +1,31 @@
+# Generic starting point. Run `sudo aiocool detect` to see what your machine has, then edit.
+
+[devices.aio]
+driver = "liquidctl"
+match = ""             # substring of the cooler name, e.g. "Kraken", "H150i", "EVGA"
+
+[devices.cpu]
+driver = "hwmon"       # Linux. Intel: "coretemp", AMD: "k10temp"
+chip = "k10temp"
+# BSD instead:
+# driver = "sysctl"
+# oids = { cpu = "dev.cpu.0.temperature" }
+
+[profiles.quiet]
+[[profiles.quiet.fans]]
+fan = "aio:fan"
+sensor = "aio:liquid_temperature"   # coolant temp: the right input for radiator fans
+curve = [[30, 25], [40, 40], [50, 80], [55, 100]]
+hardware = true                     # run it inside the cooler if supported, else in software
+
+[[profiles.quiet.fans]]
+fan = "aio:pump"                    # pump channel name varies by cooler; see liquidctl docs
+duty = 70
+
+[profiles.max]
+[[profiles.max.fans]]
+fan = "aio:fan"
+duty = 100
+[[profiles.max.fans]]
+fan = "aio:pump"
+duty = 100

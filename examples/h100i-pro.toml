@@ -1,0 +1,47 @@
+# aiocool config for the reference machine: Corsair Hydro H100i Pro (radiator fans on the
+# cooler's own fan ports), MSI PRO B850-P (NCT6687D, out-of-tree nct6687 driver), Ryzen 9 9900X.
+# Ids are "<device>:<id>"; run `aiocool status` to see every id your hardware exposes.
+
+interval = 2.0          # seconds between sensor reads
+hysteresis = 2.0        # ignore duty changes smaller than this (%), stops fan hunting
+default_profile = "normal"
+socket_group = "aiocool"   # members may switch profiles / edit curves
+
+[devices.aio]
+driver = "liquidctl"
+match = "H100i"
+
+[devices.cpu]
+driver = "hwmon"
+chip = "k10temp"
+
+[devices.board]
+driver = "hwmon"
+chip = "nct6687"
+
+# Everyday: radiator fans follow coolant temperature inside the cooler itself (keeps working
+# even if aiocoold stops), pump balanced, case fan on the BIOS curve.
+[profiles.normal]
+init.aio = { pump_mode = "balanced" }
+
+[[profiles.normal.fans]]
+fan = "aio:fan"
+sensor = "aio:liquid_temperature"
+curve = [[30, 30], [40, 40], [45, 55], [50, 70], [55, 85], [58, 100]]
+hardware = true
+
+[[profiles.normal.fans]]
+fan = "board:pwm6"
+auto = true
+
+# Gaming (switched by gamemode): everything flat out.
+[profiles.gaming]
+init.aio = { pump_mode = "performance" }
+
+[[profiles.gaming.fans]]
+fan = "aio:fan"
+duty = 100
+
+[[profiles.gaming.fans]]
+fan = "board:pwm6"
+duty = 100
