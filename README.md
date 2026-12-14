@@ -4,6 +4,12 @@ Control AIO liquid coolers and fans on Linux and the BSDs: a root daemon that ru
 a CLI, and a GTK 4 / libadwaita desktop app with live graphs, profile switching and a
 drag-and-drop curve editor.
 
+![aiocool overview: live temperatures, pump and fan speeds](https://raw.githubusercontent.com/lavluda/aiocool/main/docs/screenshots/overview.png)
+
+| Sensors | Gaming profile |
+|---|---|
+| ![Sensors page with per-device readings](https://raw.githubusercontent.com/lavluda/aiocool/main/docs/screenshots/sensors.png) | ![Overview after switching to the Gaming profile](https://raw.githubusercontent.com/lavluda/aiocool/main/docs/screenshots/gaming.png) |
+
 - **AIO coolers** through [liquidctl](https://github.com/liquidctl/liquidctl): Corsair Hydro /
   iCUE, NZXT Kraken, EVGA CLC, Asetek, MSI Coreliquid, Aquacomputer and the rest of its list.
   Pump modes and the cooler's own (on-device) fan curves are used when the cooler supports them.
