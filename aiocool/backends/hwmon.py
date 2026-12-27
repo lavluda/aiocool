@@ -58,7 +58,7 @@ class HwmonDevice:
             try:
                 with open(self.state) as f:
                     self.saved = {k: str(v) for k, v in json.load(f).items()}
-            except (OSError, ValueError):
+            except (OSError, ValueError, AttributeError):  # missing or damaged
                 pass
 
     def _persist(self):
@@ -82,6 +82,8 @@ class HwmonDevice:
         for f in glob.glob(self.path + "/temp*_input"):
             n = os.path.basename(f)[:-6]
             try:
+                if os.path.exists(self.path + "/%s_fault" % n) and _read(self.path + "/%s_fault" % n) != "0":
+                    continue  # unconnected or broken sensor: the value is meaningless
                 temps[n] = int(_read(f)) / 1000.0
             except (OSError, ValueError):
                 continue
@@ -107,22 +109,28 @@ class HwmonDevice:
 
     def set_duty(self, channel, pct):
         p = self._pwm(channel)
-        if channel not in self.saved:
-            self.saved[channel] = _read(p + "_enable")
-            self._persist()
-        _write(p + "_enable", 1)  # 1 = manual on every hwmon driver
-        _write(p, int(round(pct * 2.55)))
+        try:
+            if channel not in self.saved:
+                self.saved[channel] = _read(p + "_enable")
+                self._persist()
+            _write(p + "_enable", 1)  # 1 = manual on every hwmon driver
+            _write(p, int(round(pct * 2.55)))
+        except OSError as e:  # only this header; read() notices when the whole chip is gone
+            raise ChannelError("%s: %s" % (channel, e)) from e
 
     def set_auto(self, channel):
         # Only undo what we changed; the saved enable value is the firmware's own mode.
         if channel in self.saved:
-            orig = self.saved[channel]
-            if orig == "1":  # it was manual before us too: leave it manual but at full speed
-                _write(self._pwm(channel), 255)
-            else:
-                _write(self._pwm(channel) + "_enable", orig)
-            del self.saved[channel]
-            self._persist()
+            orig, p = self.saved[channel], self._pwm(channel)
+            try:
+                if orig == "1":  # it was manual before us too: leave it manual but at full speed
+                    _write(p, 255)
+                else:
+                    _write(p + "_enable", orig)
+                del self.saved[channel]
+                self._persist()
+            except OSError as e:
+                raise ChannelError("%s: %s" % (channel, e)) from e
 
     def hw_curve(self, channel, points):
         return False

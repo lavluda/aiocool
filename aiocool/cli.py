@@ -35,19 +35,30 @@ def detect():
     print("# aiocool detect - paste into /etc/aiocool/config.toml and edit\n")
     try:
         from liquidctl import find_liquidctl_devices
+        descs = []
         for i, d in enumerate(find_liquidctl_devices()):
-            print('[devices.aio%s]\ndriver = "liquidctl"\nmatch = "%s"\n' % (i or "", d.description))
+            index = sum(d.description.lower() in x.lower() for x in descs)  # earlier devices 'match' also finds
+            descs.append(d.description)
+            print('[devices.aio%s]\ndriver = "liquidctl"\nmatch = "%s"\n%s'
+                  % (i or "", d.description, "index = %d\n" % index if index else ""))
     except ImportError:
         print("# liquidctl not installed: no AIO detection\n")
-    from .backends import hwmon
+    from .backends import hwmon, slug
     import os
     if os.path.isdir(hwmon.ROOT):
+        chips, keys = [], set()
         for name, path in hwmon.chips():
+            index = chips.count(name)  # e.g. two NVMe drives
+            chips.append(name)
+            key = slug(name) + (str(index) if index else "")
+            while key in keys:
+                key += "_"
+            keys.add(key)
             pwms = sorted(f for f in os.listdir(path) if f.startswith("pwm") and f[3:].isdigit())
             temps = sorted(f[:-6] for f in os.listdir(path) if f.startswith("temp") and f.endswith("_input"))
-            print('# %s: temps %s%s\n[devices.%s]\ndriver = "hwmon"\nchip = "%s"\n'
+            print('# %s: temps %s%s\n[devices.%s]\ndriver = "hwmon"\nchip = "%s"\n%s'
                   % (path, " ".join(temps) or "-", ("  fan channels " + " ".join(pwms)) if pwms else "",
-                     name.replace("-", "_"), name))
+                     key, name, "index = %d\n" % index if index else ""))
     else:
         print('[devices.cpu]\ndriver = "sysctl"   # BSD: probes dev.cpu.0.temperature / hw.sensors\n')
 

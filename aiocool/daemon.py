@@ -5,7 +5,7 @@ Safety rules:
 - a curve whose sensor cannot be read drives its fan to 100 %
 - a device that disappears is retried every tick; its fans are re-applied when it returns
 - a channel that refuses a command fails only its own rule, never the device's other fans
-- on exit (SIGTERM/SIGINT/crash) every channel aiocool touched is handed back:
+- on exit (SIGTERM/SIGINT/SIGHUP/crash) every channel aiocool touched is handed back:
   hwmon -> the original firmware mode (remembered on disk), AIO -> a safe curve in the cooler
 """
 import argparse
@@ -56,10 +56,13 @@ class Daemon:
     def _load_state(self):
         try:
             with open(self.cfg["state_file"]) as f:
-                st = json.load(f)
-        except (OSError, ValueError):
+                curves = json.load(f)["curves"].items()
+        except FileNotFoundError:
             return
-        for key, pts in (st.get("curves") or {}).items():
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:  # damaged: use the config's curves
+            log.warning("ignoring %s: %s", self.cfg["state_file"], e)
+            return
+        for key, pts in curves:
             profile, _, fan = key.partition("|")
             rule = self._rule(profile, fan)
             try:
@@ -90,10 +93,16 @@ class Daemon:
                 log.error("device %s unavailable: %s", name, e)
             self.errors[name] = str(e)
             self.online[name] = False
+            try:
+                dev.close()  # opened but failed to init: don't leak a handle on every retry
+            except Exception:
+                pass
             return False
         log.info("device %s online: %s", name, getattr(dev, "description", ""))
         self.errors.pop(name, None)
         self.online[name] = True
+        # channels a crashed run left in manual mode are ours to hand back
+        self.touched.update("%s:%s" % (name, ch) for ch in getattr(dev, "saved", ()))
         for f in list(self.duty):  # force re-apply of this device's fans
             if f.startswith(name + ":"):
                 del self.duty[f]
@@ -130,7 +139,10 @@ class Daemon:
             if self.errors.get(fan) != str(e):
                 log.error("%s: %s", fan, e)
             self.errors[fan] = str(e)
-            self.duty[fan] = duty  # don't hammer a channel that refuses; retried on profile change
+            if isinstance(e.__cause__, OSError):
+                self.duty.pop(fan, None)  # I/O error: may be transient, retry next tick
+            else:
+                self.duty[fan] = duty  # don't hammer a channel that refuses; retried on profile change
             return False
         except Exception as e:
             self._fail(name, e)
@@ -158,7 +170,11 @@ class Daemon:
             self.temps, self.rpms, self.info = temps, rpms, info
             for k, v in list(temps.items()) + list(rpms.items()):
                 self.history[k].append(v)
-            for rule in self.cfg["profiles"][self.profile]["fans"]:
+            rules = self.cfg["profiles"][self.profile]["fans"]
+            for fan in self.touched - {r["fan"] for r in rules} - set(self.duty):  # not managed by this profile
+                d, _, ch = fan.partition(":")
+                self._apply({"fan": fan, "device": d, "channel": ch, "mode": "auto"}, None)
+            for rule in rules:
                 self._run_rule(rule)
 
     def _run_rule(self, rule):
@@ -193,7 +209,6 @@ class Daemon:
                 raise ValueError("daemon is shutting down")
             if name not in self.cfg["profiles"]:
                 raise ValueError("no profile %r (have: %s)" % (name, ", ".join(self.cfg["profiles"])))
-            old = {r["fan"] for r in self.cfg["profiles"][self.profile]["fans"]}
             self.profile = name
             prof = self.cfg["profiles"][name]
             for dev, kw in prof["init"].items():
@@ -203,10 +218,7 @@ class Daemon:
                     except Exception as e:
                         self._fail(dev, e)
             self.duty.clear()
-            new = {r["fan"] for r in prof["fans"]}
-            for fan in (old - new) & self.touched:  # fans the new profile doesn't manage
-                d, _, ch = fan.partition(":")
-                self._apply({"fan": fan, "device": d, "channel": ch, "mode": "auto"}, None)
+            self.sw_fallback.clear()  # this profile's curve may fit in the device
             log.info("profile -> %s", name)
             self.tick()
 
@@ -221,10 +233,11 @@ class Daemon:
                 raise ValueError("%s is not a curve rule" % fan)
             rule["curve"] = validate(points)
             self.edited["%s|%s" % (profile, fan)] = rule["curve"]
-            self._save_state()
             if profile == self.profile:
                 self.duty.pop(fan, None)
+                self.sw_fallback.discard(fan)
             self.tick()
+            self._save_state()  # last: a full disk must not keep the curve from the fan
 
     def status(self):
         with self.lock:
@@ -282,6 +295,9 @@ class Daemon:
 
 
 def serve(daemon, path, group):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        if probe.connect_ex(path) == 0:  # two daemons would fight over the fans
+            raise RuntimeError("another aiocoold is already running on %s" % path)
     if os.path.exists(path):
         os.unlink(path)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -353,9 +369,14 @@ def main(argv=None):
         return 2
     d = Daemon(cfg)
     stop = threading.Event()
-    for s in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(s, lambda *_: stop.set())
-    srv = serve(d, cfg["socket"], cfg["socket_group"])
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        if signal.getsignal(s) != signal.SIG_IGN:  # nohup
+            signal.signal(s, lambda *_: stop.set())
+    try:
+        srv = serve(d, cfg["socket"], cfg["socket_group"])
+    except RuntimeError as e:
+        log.error("%s", e)
+        return 1
     log.info("aiocoold %s: profile %s, socket %s", __version__, d.profile, cfg["socket"])
     try:
         d.set_profile(d.profile)

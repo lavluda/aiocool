@@ -1,12 +1,20 @@
 """Hardware-free tests: curves, config validation, daemon control logic, hwmon sysfs handling,
 socket round trip. Run: python3 -m unittest discover -s tests"""
+import contextlib
 import copy
+import io
 import os
+import signal
+import sys
 import tempfile
+import threading
+import types
 import unittest
+from unittest import mock
 
-from aiocool import config, curve
+from aiocool import cli, config, curve, daemon
 from aiocool.backends import ChannelError, DeviceError, hwmon
+from aiocool.backends.liquidctl_dev import LiquidctlDevice
 from aiocool.client import ClientError, request
 from aiocool.daemon import Daemon, serve
 
@@ -17,12 +25,13 @@ class FakeDevice:
     def __init__(self, temps=None, rpms=None, hw_curve=True):
         self.temps, self.rpms, self.can_curve = temps or {}, rpms or {}, hw_curve
         self.calls, self.fail_read, self.bad_channels = [], False, set()
+        self.handles = 0
 
     def open(self):
-        pass
+        self.handles += 1
 
     def close(self):
-        pass
+        self.handles -= 1
 
     def init(self, **kw):
         self.calls.append(("init", kw))
@@ -219,6 +228,49 @@ class DaemonTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.d.set_profile("nope")
 
+    def test_dropped_fan_is_released_once_its_device_returns(self):
+        self.d.set_profile("gaming")
+        self.d.cfg["profiles"]["normal"]["fans"].pop()  # normal no longer lists board:pwm6
+        self.board.fail_read = True
+        self.d.tick()
+        self.d.set_profile("normal")                     # board is offline during the switch
+        self.assertIn("board:pwm6", self.d.touched)
+        self.board.fail_read = False
+        self.d.tick()
+        self.assertEqual(self.board.last("auto"), ("auto", "pwm6"))
+        self.assertNotIn("board:pwm6", self.d.touched)
+
+    def test_failed_init_closes_the_device(self):
+        self.aio.init = mock.Mock(side_effect=ValueError("unknown pump mode"))
+        self.d.set_profile("normal")
+        self.d.tick()
+        self.assertLessEqual(self.aio.handles, 0)
+
+    def test_damaged_state_file_does_not_stop_the_daemon(self):
+        for text in ("[]", "null", "{}", '{"curves": []}', "", "\0\0"):
+            with open(os.path.join(self.tmp.name, "state.json"), "w") as f:
+                f.write(text)
+            self.assertEqual(self.daemon().edited, {}, msg=text)
+
+    def test_curve_edit_reaches_the_fan_when_it_cannot_be_saved(self):
+        self.d.set_profile("normal")
+        self.aio.calls.clear()
+        with mock.patch.object(self.d, "_save_state", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.d.set_curve("normal", "aio:fan", [[30, 40], [50, 100]])
+        self.assertEqual(self.aio.calls, [("hw_curve", "fan")])
+
+    def test_second_daemon_refuses_to_start(self):
+        path = os.path.join(self.tmp.name, "s.sock")
+        srv = serve(self.d, path, "no-such-group-aiocool")
+        try:
+            with self.assertRaises(RuntimeError):
+                serve(self.d, path, "no-such-group-aiocool")
+            self.assertIn("profile", request("status", path))
+        finally:
+            srv.close()
+        serve(self.d, path, "no-such-group-aiocool").close()  # a stale socket file is fine
+
     def test_history_keeps_recent_samples(self):
         self.d.set_profile("normal")
         for t in (46.0, 47.0):
@@ -281,6 +333,78 @@ class HwmonTest(unittest.TestCase):
         dev2.set_auto("pwm1")
         self.assertEqual(self.val("pwm1_enable"), "2")
 
+    def write(self, f, v):
+        with open(os.path.join(self.chip, f), "w") as fh:
+            fh.write(v + "\n")
+
+    def cfg(self, fans):
+        return config.parse({"devices": {"board": {"driver": "hwmon", "chip": "nct6687"}},
+                            "profiles": {"p": {"fans": fans}},
+                            "socket": os.path.join(self.tmp.name, "s.sock"), "socket_group": "no-such-group-aiocool",
+                            "state_file": os.path.join(self.state, "state.json")})
+
+    def test_fan_left_manual_by_a_crash_is_released(self):
+        Daemon(self.cfg([{"fan": "board:pwm1", "duty": 20}])).tick()  # then killed
+        self.assertEqual(self.val("pwm1_enable"), "1")
+        Daemon(self.cfg([])).tick()
+        self.assertEqual(self.val("pwm1_enable"), "2")
+
+    def test_faulty_sensor_is_unreadable(self):
+        curve_rule = {"fan": "board:pwm1", "sensor": "board:temp1", "curve": [[30, 20], [80, 100]]}
+        self.write("temp1_input", "-128000")  # what many chips report for an open diode
+        self.write("temp1_fault", "1")
+        Daemon(self.cfg([curve_rule])).tick()
+        self.assertEqual(self.val("pwm1"), "255")
+        self.write("temp1_input", "30000")
+        self.write("temp1_fault", "0")
+        Daemon(self.cfg([curve_rule])).tick()
+        self.assertEqual(self.val("pwm1"), "51")
+
+    def test_header_io_error_does_not_block_the_others_and_is_retried(self):
+        self.write("pwm2", "50")
+        os.mkdir(os.path.join(self.chip, "pwm2_enable"))  # reading or writing it raises OSError
+        d = Daemon(self.cfg([{"fan": "board:pwm2", "duty": 100}, {"fan": "board:pwm1", "duty": 100}]))
+        d.tick()
+        self.assertEqual(self.val("pwm1"), "255")
+        self.assertTrue(d.status()["rules"][0]["error"])
+        os.rmdir(os.path.join(self.chip, "pwm2_enable"))
+        self.write("pwm2_enable", "2")
+        d.tick()
+        self.assertEqual(self.val("pwm2"), "255")
+
+    def test_damaged_state_file(self):
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, "hwmon-nct6687-0.json"), "w") as f:
+            f.write("[]")
+        hwmon.HwmonDevice("board", "nct6687", state_dir=self.state).open()
+
+    def test_sighup_hands_the_fans_back(self):
+        old = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        timer = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGHUP))
+        try:
+            with mock.patch.object(daemon, "load", return_value=self.cfg([{"fan": "board:pwm1", "duty": 20}])):
+                timer.start()
+                self.assertEqual(daemon.main([]), 0)
+        finally:
+            for s, h in old.items():
+                signal.signal(s, h)
+        self.assertEqual((self.val("pwm1"), self.val("pwm1_enable")), ("51", "2"))
+
+    def test_detect_prints_a_loadable_config(self):
+        for n, name in enumerate(("nvme", "nvme", "r8169_0_a00:00"), 4):  # two drives; ':' is not a TOML key
+            os.makedirs(os.path.join(self.root, "hwmon%d" % n))
+            with open(os.path.join(self.root, "hwmon%d" % n, "name"), "w") as f:
+                f.write(name + "\n")
+        lc = types.SimpleNamespace(find_liquidctl_devices=lambda: [
+            types.SimpleNamespace(description="Corsair H100i"), types.SimpleNamespace(description="Corsair H100i")])
+        out = io.StringIO()
+        with mock.patch.dict(sys.modules, liquidctl=lc), contextlib.redirect_stdout(out):
+            cli.detect()
+        devs = config.parse(config.tomllib.loads(out.getvalue() + "[profiles.p]\n"))["devices"]
+        self.assertEqual({n: d.get("index", 0) for n, d in devs.items()},
+                         {"aio": 0, "aio1": 1, "nct6687": 0, "nvme": 0, "nvme1": 1, "r8169_0_a00_00": 0})
+
     def test_bad_channel_is_channel_error(self):
         dev = hwmon.HwmonDevice("board", "nct6687")
         dev.open()
@@ -289,6 +413,22 @@ class HwmonTest(unittest.TestCase):
                 dev.set_duty(ch, 50)
         with self.assertRaises(DeviceError):
             hwmon.HwmonDevice("x", "no-such-chip").open()
+
+
+class LiquidctlTest(unittest.TestCase):
+    def test_curve_the_cooler_refuses_runs_in_software(self):
+        err = types.SimpleNamespace(NotSupportedByDevice=type("A", (Exception,), {}),
+                                    NotSupportedByDriver=type("B", (Exception,), {}))
+        dev = LiquidctlDevice("aio")
+        dev.dev = mock.Mock()
+        dev.dev.set_speed_profile.side_effect = ValueError("too many PWM points (7), only 6 supported")
+        with mock.patch.dict(sys.modules, {"liquidctl": mock.Mock(), "liquidctl.error": err}):
+            self.assertFalse(dev.hw_curve("fan", [(30, 30), (50, 100)]))
+            dev.set_auto("fan")  # safe hands-off state without an on-device curve
+            dev.dev.set_fixed_speed.assert_called_with("fan", 100)
+            dev.dev.set_fixed_speed.side_effect = ValueError("unknown channel")
+            with self.assertRaises(ChannelError):
+                dev.set_duty("nope", 50)
 
 
 if __name__ == "__main__":

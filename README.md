@@ -74,11 +74,12 @@ PyGObject:
 | FreeBSD | `py311-gobject3 gtk4 libadwaita` |
 
 ```sh
-python3 -m venv --system-site-packages /opt/aiocool/venv
-/opt/aiocool/venv/bin/pip install .            # add '.[aio]' to pull liquidctl from PyPI
-ln -s /opt/aiocool/venv/bin/aiocool* /usr/local/bin/
-sudo aiocool detect > /etc/aiocool/config.toml # starter config, then edit (see examples/)
-groupadd --system aiocool && usermod -aG aiocool $USER   # non-root profile switching
+sudo python3 -m venv --system-site-packages /opt/aiocool/venv
+sudo /opt/aiocool/venv/bin/pip install .       # '.[aio]' instead of . pulls liquidctl from PyPI
+sudo ln -s /opt/aiocool/venv/bin/aiocool* /usr/local/bin/
+sudo mkdir -p /etc/aiocool
+sudo aiocool detect | sudo tee /etc/aiocool/config.toml  # starter config, then edit (see examples/)
+sudo groupadd --system aiocool && sudo usermod -aG aiocool $USER   # non-root profile switching
 ```
 
 Service files: `packaging/systemd`, `packaging/openrc`, `packaging/freebsd`.
