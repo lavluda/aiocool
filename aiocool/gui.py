@@ -806,7 +806,7 @@ class Window(Adw.ApplicationWindow):
 
         temps = {k: v for k, v in st["temps"].items() if v}
         rpms = {k: v for k, v in st["rpms"].items() if v}
-        key = (tuple(sorted(temps)), tuple(sorted(rpms)), tuple((r["fan"], r["mode"]) for r in st["rules"]))
+        key = (st["profile"], tuple(sorted(temps)), tuple(sorted(rpms)), tuple((r["fan"], r["mode"]) for r in st["rules"]))
         if key != self.layout_key:
             self.layout_key = key
             self._build(st, temps, rpms)

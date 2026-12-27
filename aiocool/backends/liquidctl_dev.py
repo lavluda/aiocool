@@ -63,10 +63,8 @@ class LiquidctlDevice:
         try:
             self.dev.set_speed_profile(channel, [(int(t), int(round(d))) for t, d in points])
             return True
-        except _unsupported():
-            return False
-        except (ValueError, KeyError) as e:  # unknown channel, too many points, ...
-            raise ChannelError("%s: %s" % (channel, e))
+        except (ValueError, KeyError) + _unsupported():
+            return False  # too many points, ...: run it in software; set_duty reports an unknown channel
 
     def set_auto(self, channel):
         if not self.hw_curve(channel, SAFE_CURVE):
