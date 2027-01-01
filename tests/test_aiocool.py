@@ -6,6 +6,7 @@ import io
 import os
 import shutil
 import signal
+import socket
 import sys
 import tempfile
 import threading
@@ -21,6 +22,15 @@ from aiocool.client import ClientError, request
 from aiocool.daemon import Daemon, serve
 
 EXAMPLE = os.path.join(os.path.dirname(__file__), "..", "examples", "h100i-pro.toml")
+
+
+def stop(srv):
+    """Stop serving, as the end of the process does: on Linux, close() alone leaves the accept thread listening."""
+    try:
+        srv.shutdown(socket.SHUT_RDWR)
+    except OSError:  # macOS refuses this on a listening socket, and does not need it
+        pass
+    srv.close()
 
 
 class FakeDevice:
@@ -301,7 +311,7 @@ class DaemonTest(unittest.TestCase):
                 serve(self.d, path, "no-such-group-aiocool")
             self.assertIn("profile", request("status", path))
         finally:
-            srv.close()
+            stop(srv)
         serve(self.d, path, "no-such-group-aiocool").close()  # a stale socket file is fine
 
     def test_history_keeps_recent_samples(self):
@@ -477,7 +487,7 @@ class HwmonTest(unittest.TestCase):
                 self.assertEqual(daemon.main(["-c", conf]), 2)
                 self.assertEqual(self.val("pwm1_enable"), "1", msg="taken from a running daemon")
             finally:
-                srv.close()
+                stop(srv)
             self.assertEqual(daemon.main(["-c", conf]), 2)
             self.assertEqual(self.val("pwm1_enable"), "2", msg=broken)
 
