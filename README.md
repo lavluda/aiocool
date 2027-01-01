@@ -48,7 +48,8 @@ supported through liquidctl/hwmon but not yet tested on real hardware.
   re-applied when it comes back.
 - On exit every channel aiocool touched is handed back: motherboard headers to their original
   firmware mode, AIO fans to a safe curve stored inside the cooler. Motherboard headers left in
-  manual mode by a crash are handed back on the next start, even if the config is broken.
+  manual mode by a crash are handed back on the next start, even if the config is broken
+  (unless another aiocoold is running).
 - `hardware = true` curves run inside the cooler, so they keep working if the daemon dies.
 - Curves are rejected unless they are finite, never slow a fan as temperature rises, and reach
   100 % by 95 °C - whether they come from the config, the CLI or the GUI.

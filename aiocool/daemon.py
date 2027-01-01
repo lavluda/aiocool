@@ -11,6 +11,7 @@ Safety rules:
 """
 import argparse
 import collections
+import fcntl
 import grp
 import json
 import logging
@@ -25,6 +26,7 @@ from .config import load, state_and_socket
 from .curve import duty_for, validate
 
 log = logging.getLogger("aiocoold")
+LOCK_FILE = "/var/run/aiocoold.lock"  # one for every config: two configs can name the same chip
 MAX_CLIENTS = 8
 HISTORY = 150  # samples per sensor kept for clients (5 min at the default 2 s interval)
 
@@ -314,6 +316,23 @@ class Daemon:
             log.info("released fans%s", "" if not self.touched else " except " + ", ".join(sorted(self.touched)))
 
 
+def _lock(mode):
+    """Running daemons share LOCK_FILE; releasing fans without a config needs it exclusively.
+    Returns the open file that holds the lock, or None. The kernel frees it after a crash."""
+    try:
+        f = open(LOCK_FILE, "a", opener=lambda p, flags: os.open(p, flags, 0o600))
+    except OSError as e:
+        log.warning("no lock: %s", e)
+        return None
+    try:
+        fcntl.flock(f, mode)
+    except OSError as e:
+        log.warning("no lock: %s: %s", LOCK_FILE, e)
+        f.close()
+        return None
+    return f
+
+
 def _running(path):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
         return probe.connect_ex(path) == 0
@@ -392,9 +411,15 @@ def main(argv=None):
     except Exception as e:  # ConfigError, or a wrong type or driver that load() lets through
         log.error("config: %s", e)
         state_file, sock = state_and_socket(a.config)
-        if not _running(sock):  # else the fans are in use
-            hwmon.release_saved(os.path.dirname(state_file))
+        lock = _lock(fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if lock:
+            with lock:
+                if not _running(sock):
+                    hwmon.release_saved(os.path.dirname(state_file))
+        else:
+            log.error("fans not released: another aiocoold is running, or that can't be ruled out")
         return 2
+    lock = _lock(fcntl.LOCK_SH)  # before any fan is touched, until they are handed back
     stop = threading.Event()
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         if signal.getsignal(s) != signal.SIG_IGN:  # nohup
@@ -403,6 +428,8 @@ def main(argv=None):
         srv = serve(d, cfg["socket"], cfg["socket_group"])
     except RuntimeError as e:
         log.error("%s", e)
+        if lock:
+            lock.close()
         return 1
     log.info("aiocoold %s: profile %s, socket %s", __version__, d.profile, cfg["socket"])
     try:
@@ -416,6 +443,8 @@ def main(argv=None):
             os.unlink(cfg["socket"])
         except OSError:
             pass
+        if lock:
+            lock.close()
     return 0
 
 
