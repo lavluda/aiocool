@@ -194,6 +194,30 @@ class DaemonTest(unittest.TestCase):
         self.assertIn(("init", {"pump_mode": "performance"}), self.aio.calls)
         self.assertEqual(self.aio.last("duty"), ("duty", "fan", 100.0))
 
+    def test_failing_status_read_drives_the_fan_to_full_speed(self):
+        self.aio.can_curve = False
+        self.aio.temps["liquid_temperature"] = 25.0
+        self.d.set_profile("normal")
+        self.assertLess(self.aio.last("duty")[2], 100)
+        self.aio.fail_read = True
+        self.aio.bad_channels.add("fan")  # the first attempt fails too
+        self.cpu.temps["temp1"] = 71.0
+        self.d.tick()
+        self.assertEqual(self.d.temps["cpu:temp1"], 71.0)  # the other devices go on
+        self.aio.bad_channels.clear()
+        self.d.tick()
+        self.assertEqual(self.aio.last("duty"), ("duty", "fan", 100.0))
+        self.assertEqual(self.d.status()["rules"][0]["duty"], 100.0)
+        self.assertLessEqual(self.aio.handles, 0)
+        self.aio.fail_read = False
+        self.d.tick()
+        self.assertLess(self.aio.last("duty")[2], 100)  # back on the curve
+
+    def test_failing_init_drives_the_fan_to_full_speed(self):
+        self.aio.init = mock.Mock(side_effect=OSError("usb"))
+        self.d.set_profile("normal")
+        self.assertEqual(self.aio.last("duty"), ("duty", "fan", 100.0))
+
     def test_bad_channel_fails_only_its_rule(self):
         self.board.bad_channels.add("pwm6")
         self.d.set_profile("gaming")
@@ -371,6 +395,35 @@ class HwmonTest(unittest.TestCase):
         self.write("pwm2_enable", "2")
         d.tick()
         self.assertEqual(self.val("pwm2"), "255")
+
+    def test_fan_is_released_when_only_its_speed_write_failed(self):
+        os.remove(os.path.join(self.chip, "pwm1"))
+        os.mkdir(os.path.join(self.chip, "pwm1"))  # writing the speed raises OSError
+        d = Daemon(self.cfg([{"fan": "board:pwm1", "duty": 20}]))
+        d.tick()
+        self.assertEqual(self.val("pwm1_enable"), "1")
+        d.shutdown()
+        self.assertEqual(self.val("pwm1_enable"), "2")
+
+    def test_broken_config_still_releases_fans_left_manual_by_a_crash(self):
+        conf = os.path.join(self.tmp.name, "config.toml")
+        cfg = self.cfg([{"fan": "board:pwm1", "duty": 20}])
+        head = 'state_file = "%s"\nsocket = "%s"\n' % (cfg["state_file"], cfg["socket"])
+        for broken in ("[devices", "profiles = 3\n[devices.a]\ndriver = 'hwmon'\n",
+                       "[devices.a]\ndriver = 'typo'\n[profiles.p]\n"):
+            with open(conf, "w") as f:
+                f.write(head + broken)
+            d = Daemon(cfg)
+            d.tick()  # then killed
+            self.assertEqual(self.val("pwm1_enable"), "1")
+            srv = serve(d, cfg["socket"], "no-such-group-aiocool")
+            try:
+                self.assertEqual(daemon.main(["-c", conf]), 2)
+                self.assertEqual(self.val("pwm1_enable"), "1", msg="taken from a running daemon")
+            finally:
+                srv.close()
+            self.assertEqual(daemon.main(["-c", conf]), 2)
+            self.assertEqual(self.val("pwm1_enable"), "2", msg=broken)
 
     def test_damaged_state_file(self):
         os.makedirs(self.state)

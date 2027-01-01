@@ -1,5 +1,6 @@
 """Config file loading and validation (TOML). See examples/ for full files."""
 import os
+import re
 
 try:
     import tomllib  # Python 3.11+
@@ -8,6 +9,8 @@ except ImportError:  # 3.9 / 3.10
 
 from . import DEFAULT_SOCKET
 from .curve import validate as validate_curve
+
+DEFAULT_STATE = "/var/db/aiocool/state.json" if not os.path.isdir("/var/lib") else "/var/lib/aiocool/state.json"
 
 
 class ConfigError(Exception):
@@ -93,8 +96,7 @@ def parse(data):
         "hysteresis": hysteresis,
         "socket": data.get("socket", DEFAULT_SOCKET),
         "socket_group": data.get("socket_group", "aiocool"),
-        "state_file": data.get("state_file", "/var/db/aiocool/state.json" if not os.path.isdir("/var/lib")
-                               else "/var/lib/aiocool/state.json"),
+        "state_file": data.get("state_file", DEFAULT_STATE),
         "default_profile": default,
         "devices": devices,
         "profiles": profiles,
@@ -109,3 +111,17 @@ def load(path):
         raise ConfigError("%s: %s" % (path, e))
     except OSError as e:
         raise ConfigError(str(e))
+
+
+def state_and_socket(path):
+    """state_file and socket of a config that may not parse; the defaults if they can't be found."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        text = ""
+    out = []
+    for key, default in (("state_file", DEFAULT_STATE), ("socket", DEFAULT_SOCKET)):
+        m = re.search(r"""^[ \t]*%s[ \t]*=[ \t]*(["'])(.+?)\1""" % key, text, re.M)
+        out.append(m.group(2) if m else default)
+    return out

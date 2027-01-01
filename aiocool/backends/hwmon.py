@@ -3,10 +3,12 @@ Select the chip by its hwmon 'name' (k10temp, coretemp, nct6687, it8689, amdgpu,
 hwmonN numbers change between boots, names do not."""
 import glob
 import json
+import logging
 import os
 
 from . import ChannelError, DeviceError
 
+log = logging.getLogger("aiocoold")
 ROOT = "/sys/class/hwmon"
 FRIENDLY = {  # chip name -> (what it is, vendor part) for display only
     "k10temp": ("CPU", "AMD k10temp"), "coretemp": ("CPU", "Intel coretemp"), "zenpower": ("CPU", "AMD zenpower"),
@@ -134,3 +136,21 @@ class HwmonDevice:
 
     def hw_curve(self, channel, points):
         return False
+
+
+def release_saved(state_dir):
+    """Hand back every channel a crashed run left in manual mode, without needing a config."""
+    for path in glob.glob(os.path.join(glob.escape(state_dir), "hwmon-*-*.json")):
+        chip, _, index = os.path.basename(path)[len("hwmon-"):-len(".json")].rpartition("-")
+        try:
+            dev = HwmonDevice(chip, chip, index, state_dir)
+            dev.open()
+        except (DeviceError, ValueError) as e:
+            log.error("could not release the fans of %s: %s", chip, e)
+            continue
+        for ch in list(dev.saved):
+            try:
+                dev.set_auto(ch)
+                log.info("released %s:%s", chip, ch)
+            except ChannelError as e:
+                log.error("could not release %s: %s", chip, e)

@@ -3,7 +3,8 @@
 Safety rules:
 - every accepted curve reaches 100 % by curve.FULL_SPEED_BY °C
 - a curve whose sensor cannot be read drives its fan to 100 %
-- a device that disappears is retried every tick; its fans are re-applied when it returns
+- a device that fails gets its fans set to 100 % if it still takes commands, and is retried every
+  tick; its fans are re-applied when it returns
 - a channel that refuses a command fails only its own rule, never the device's other fans
 - on exit (SIGTERM/SIGINT/SIGHUP/crash) every channel aiocool touched is handed back:
   hwmon -> the original firmware mode (remembered on disk), AIO -> a safe curve in the cooler
@@ -19,8 +20,8 @@ import socket
 import threading
 
 from . import DEFAULT_CONFIG, __version__
-from .backends import ChannelError, make
-from .config import ConfigError, load
+from .backends import ChannelError, hwmon, make
+from .config import load, state_and_socket
 from .curve import duty_for, validate
 
 log = logging.getLogger("aiocoold")
@@ -85,14 +86,18 @@ class Daemon:
         if self.online.get(name):
             return True
         dev = self.devices[name]
+        opened = False
         try:
             dev.open()
+            opened = True
             dev.init(**self.cfg["profiles"][self.profile]["init"].get(name, {}))
         except Exception as e:  # any driver/USB error: keep running, retry next tick
             if self.errors.get(name) != str(e):
                 log.error("device %s unavailable: %s", name, e)
             self.errors[name] = str(e)
             self.online[name] = False
+            if opened:
+                self._full_speed(name)
             try:
                 dev.close()  # opened but failed to init: don't leak a handle on every retry
             except Exception:
@@ -108,10 +113,25 @@ class Daemon:
                 del self.duty[f]
         return True
 
+    def _full_speed(self, name):
+        """The device is failing, so its rules can't run: don't leave its fans at their last speed."""
+        rules = self.cfg["profiles"][self.profile]["fans"]
+        for fan in self.touched | {r["fan"] for r in rules if r["mode"] != "auto"}:
+            d, _, ch = fan.partition(":")
+            if d != name:
+                continue
+            self.touched.add(fan)
+            try:
+                self.devices[name].set_duty(ch, 100.0)
+                self.duty[fan] = 100.0
+            except Exception as e:  # tried again next tick
+                log.error("could not set %s to 100%%: %s", fan, e)
+
     def _fail(self, name, e):
         log.error("device %s error: %s", name, e)
         self.errors[name] = str(e)
         self.online[name] = False
+        self._full_speed(name)
         try:
             self.devices[name].close()
         except Exception:
@@ -129,12 +149,12 @@ class Daemon:
                 dev.set_auto(ch)
                 self.touched.discard(fan)
             elif duty is None:
+                self.touched.add(fan)  # before the write: it can fail halfway, in manual mode
                 if not dev.hw_curve(ch, rule["curve"]):
                     return "unsupported"
-                self.touched.add(fan)
             else:
-                dev.set_duty(ch, duty)
                 self.touched.add(fan)
+                dev.set_duty(ch, duty)
         except ChannelError as e:
             if self.errors.get(fan) != str(e):
                 log.error("%s: %s", fan, e)
@@ -294,10 +314,14 @@ class Daemon:
             log.info("released fans%s", "" if not self.touched else " except " + ", ".join(sorted(self.touched)))
 
 
-def serve(daemon, path, group):
+def _running(path):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
-        if probe.connect_ex(path) == 0:  # two daemons would fight over the fans
-            raise RuntimeError("another aiocoold is already running on %s" % path)
+        return probe.connect_ex(path) == 0
+
+
+def serve(daemon, path, group):
+    if _running(path):  # two daemons would fight over the fans
+        raise RuntimeError("another aiocoold is already running on %s" % path)
     if os.path.exists(path):
         os.unlink(path)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -364,10 +388,13 @@ def main(argv=None):
                         format="%(asctime)s %(levelname)s %(message)s")
     try:
         cfg = load(a.config)
-    except ConfigError as e:
+        d = Daemon(cfg)
+    except Exception as e:  # ConfigError, or a wrong type or driver that load() lets through
         log.error("config: %s", e)
+        state_file, sock = state_and_socket(a.config)
+        if not _running(sock):  # else the fans are in use
+            hwmon.release_saved(os.path.dirname(state_file))
         return 2
-    d = Daemon(cfg)
     stop = threading.Event()
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         if signal.getsignal(s) != signal.SIG_IGN:  # nohup
