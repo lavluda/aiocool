@@ -4,10 +4,12 @@ import contextlib
 import copy
 import io
 import os
+import shutil
 import signal
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -213,6 +215,13 @@ class DaemonTest(unittest.TestCase):
         self.d.tick()
         self.assertLess(self.aio.last("duty")[2], 100)  # back on the curve
 
+    def test_fan_is_released_when_its_write_failed(self):
+        self.board.set_duty = mock.Mock(side_effect=OSError("usb"))  # may have switched to manual mode first
+        self.d.set_profile("gaming")
+        self.board.calls.clear()
+        self.d.shutdown()
+        self.assertIn(("auto", "pwm6"), self.board.calls)
+
     def test_failing_init_drives_the_fan_to_full_speed(self):
         self.aio.init = mock.Mock(side_effect=OSError("usb"))
         self.d.set_profile("normal")
@@ -334,6 +343,9 @@ class HwmonTest(unittest.TestCase):
                 fh.write(v + "\n")
         self.old_root, hwmon.ROOT = hwmon.ROOT, self.root
         self.state = os.path.join(self.tmp.name, "state")
+        lock = mock.patch.object(daemon, "LOCK_FILE", os.path.join(self.tmp.name, "lock"), create=True)
+        lock.start()
+        self.addCleanup(lock.stop)
 
     def tearDown(self):
         hwmon.ROOT = self.old_root
@@ -396,13 +408,57 @@ class HwmonTest(unittest.TestCase):
         d.tick()
         self.assertEqual(self.val("pwm2"), "255")
 
-    def test_fan_is_released_when_only_its_speed_write_failed(self):
+    def test_failed_speed_write_leaves_the_header_to_the_firmware(self):
         os.remove(os.path.join(self.chip, "pwm1"))
         os.mkdir(os.path.join(self.chip, "pwm1"))  # writing the speed raises OSError
         d = Daemon(self.cfg([{"fan": "board:pwm1", "duty": 20}]))
         d.tick()
-        self.assertEqual(self.val("pwm1_enable"), "1")
-        d.shutdown()
+        self.assertEqual(self.val("pwm1_enable"), "2")
+        os.rmdir(os.path.join(self.chip, "pwm1"))
+        self.write("pwm1", "120")
+        d.tick()  # retried
+        self.assertEqual((self.val("pwm1_enable"), self.val("pwm1")), ("1", "51"))
+
+    def test_broken_config_leaves_the_fans_of_a_running_daemon_alone(self):
+        good, typo = (os.path.join(self.tmp.name, n) for n in ("good.toml", "typo.toml"))
+        other = os.path.join(self.tmp.name, "other")  # leftovers in a second state folder, same chip
+        with open(good, "w") as f:
+            f.write('state_file = "%s/state.json"\nsocket = "%s/s.sock"\n[devices.board]\ndriver = "hwmon"\n'
+                    'chip = "nct6687"\n[[profiles.p.fans]]\nfan = "board:pwm1"\nduty = 20\n'
+                    % (self.state, self.tmp.name))
+        seen = []
+
+        def second():
+            try:
+                end = time.monotonic() + 5
+                while self.val("pwm1_enable") != "1" and time.monotonic() < end:
+                    time.sleep(0.01)
+                shutil.copytree(self.state, other)
+                for state in (self.state, other):
+                    with open(typo, "w") as f:
+                        f.write('state_file = "%s/state.json"\nsocket = "%s/no.sock"\n[devices' % (state, state))
+                    seen.append((daemon.main(["-c", typo]), self.val("pwm1_enable")))
+            finally:
+                os.kill(os.getpid(), signal.SIGHUP)
+
+        old = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        t = threading.Timer(0.3, second)
+        try:
+            t.start()
+            self.assertEqual(daemon.main(["-c", good]), 0)
+        finally:
+            t.join()
+            for s, h in old.items():
+                signal.signal(s, h)
+        self.assertEqual(seen, [(2, "1"), (2, "1")])
+        self.assertEqual(self.val("pwm1_enable"), "2")
+
+        self.write("pwm1_enable", "1")
+        with mock.patch.object(daemon, "LOCK_FILE", os.path.join(self.tmp.name, "missing", "lock"), create=True):
+            daemon.main(["-c", typo])
+        self.assertEqual(self.val("pwm1_enable"), "1", msg="released without knowing the lock")
+        daemon.main(["-c", typo])  # the lock file is still there, but nobody holds it
         self.assertEqual(self.val("pwm1_enable"), "2")
 
     def test_broken_config_still_releases_fans_left_manual_by_a_crash(self):

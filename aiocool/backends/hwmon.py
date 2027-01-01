@@ -116,7 +116,11 @@ class HwmonDevice:
                 self.saved[channel] = _read(p + "_enable")
                 self._persist()
             _write(p + "_enable", 1)  # 1 = manual on every hwmon driver
-            _write(p, int(round(pct * 2.55)))
+            try:
+                _write(p, int(round(pct * 2.55)))
+            except OSError:
+                _write(p + "_enable", self.saved[channel])  # not stuck in manual mode at the old speed
+                raise
         except OSError as e:  # only this header; read() notices when the whole chip is gone
             raise ChannelError("%s: %s" % (channel, e)) from e
 
