@@ -42,11 +42,13 @@ supported through liquidctl/hwmon but not yet tested on real hardware.
 
 ## Safety
 
-- A curve whose sensor stops answering drives its fan to 100 %.
+- A curve whose sensor stops answering drives its fan to 100 %. So does a cooler whose status can
+  no longer be read, as long as it still takes commands.
 - A device that disappears (USB reset, cooler power cycle) is retried every tick and fully
   re-applied when it comes back.
 - On exit every channel aiocool touched is handed back: motherboard headers to their original
-  firmware mode, AIO fans to a safe curve stored inside the cooler.
+  firmware mode, AIO fans to a safe curve stored inside the cooler. Motherboard headers left in
+  manual mode by a crash are handed back on the next start, even if the config is broken.
 - `hardware = true` curves run inside the cooler, so they keep working if the daemon dies.
 - Curves are rejected unless they are finite, never slow a fan as temperature rises, and reach
   100 % by 95 °C - whether they come from the config, the CLI or the GUI.
